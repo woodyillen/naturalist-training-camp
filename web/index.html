@@ -1,0 +1,239 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>博物学家训练营 · 昆虫识别训练</title>
+<link rel="stylesheet" href="css/app.css?v=10">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">🪲</span>
+    <div class="brand-text">
+      <h1>博物学家训练营</h1>
+      <p class="tagline">专业图鉴识别训练系统</p>
+    </div>
+  </div>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-view="home">图鉴库</button>
+    <button class="tab" data-view="train">训练场</button>
+    <button class="tab" data-view="growth">成长</button>
+    <button class="tab" data-view="ingest">入库</button>
+  </nav>
+
+  <div class="user-chip">
+    <input id="userName" type="text" value="采集者" spellcheck="false" title="用户名">
+    <div class="user-meta">
+      <span class="lvl-badge" id="lvlBadge">Lv.1</span>
+      <span class="xp-bar"><i id="xpFill"></i></span>
+      <span class="xp-text" id="xpText">0 XP</span>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+  <section class="view" id="view-home">
+    <div class="stats-row" id="statsRow"></div>
+
+    <div class="toolbar">
+      <div class="search-wrap">
+        <input type="search" id="searchInput" placeholder="搜索中文名 / 学名 / 特征…">
+      </div>
+      <div class="filter-group">
+        <select id="rankFilter">
+          <option value="species" selected>种</option>
+          <option value="genus">属</option>
+          <option value="family">科</option>
+          <option value="">全部层级</option>
+        </select>
+        <select id="bookFilter" title="按图鉴筛选">
+          <option value="">全部图鉴</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="grid" id="taxonGrid"></div>
+      <aside class="detail-panel" id="detailPanel">
+        <div class="empty-state">
+          <div class="empty-icon">📖</div>
+          <p>选择一个物种查看<br>识别特征、图片与相似种</p>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- 图鉴内容浏览（整本翻阅） -->
+  <div class="bkview-overlay hidden" id="bookViewOverlay">
+    <div class="bkview-box">
+      <div class="bkview-head">
+        <div>
+          <h3 id="bkviewTitle">图鉴浏览</h3>
+          <p class="bkview-sub" id="bkviewSub"></p>
+        </div>
+        <button class="btn ghost sm" id="bkviewClose">关闭</button>
+      </div>
+      <div class="bkview-tabs">
+        <button class="bkview-tab active" data-bk="species">物种名录</button>
+        <button class="bkview-tab" data-bk="plates">图版页</button>
+        <button class="bkview-tab" data-bk="images">标本图</button>
+      </div>
+      <div class="bkview-body" id="bkviewBody"></div>
+    </div>
+  </div>
+
+  <section class="view hidden" id="view-train">
+    <div class="train-wrap">
+      <div class="train-head">
+        <div class="train-meta">
+          <span class="pill" id="trainMode">随机挑战</span>
+          <span class="pill ghost" id="trainStreak">🔥 0</span>
+          <span class="pill ghost" id="trainProgress">0 / 10</span>
+        </div>
+        <div class="train-controls">
+          <select id="trainQType">
+            <option value="image_ident">看图识种</option>
+            <option value="character">特征归属</option>
+            <option value="reverse">反向辨识</option>
+            <option value="pair">同属辨析</option>
+            <option value="all">混合出题</option>
+          </select>
+          <select id="trainBook" title="按题库来源的图鉴筛选">
+            <option value="">全部图鉴</option>
+          </select>
+          <select id="trainOrder" title="按昆虫分类目筛选">
+            <option value="">全部分类</option>
+          </select>
+          <select id="trainScope">
+            <option value="all">全库随机</option>
+            <option value="weak">我的薄弱种</option>
+            <option value="wrong">错题重练</option>
+          </select>
+          <select id="trainDiff">
+            <option value="1">入门</option>
+            <option value="2" selected>标准</option>
+            <option value="3">困难</option>
+            <option value="4">专家</option>
+          </select>
+          <select id="trainDistractor" title="干扰项从多近的类群里取">
+            <option value="auto">自动干扰</option>
+            <option value="family">同科干扰</option>
+            <option value="genus">同属干扰</option>
+          </select>
+          <button class="btn ghost" id="btnHint">提示 -5 XP</button>
+          <button class="btn ghost" id="btnSkip">跳过</button>
+        </div>
+      </div>
+
+      <div class="exp-hud" id="expHud" hidden></div>
+      <div class="question-card" id="questionCard">
+        <h2 class="q-stem" id="qStem">正在准备题目…</h2>
+        <div class="q-figure" id="qFigure"></div>
+        <div class="q-options" id="qOptions"></div>
+        <div class="q-feedback" id="qFeedback"></div>
+        <button class="btn primary" id="btnNext" hidden>下一题</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="view hidden" id="view-growth">
+    <div class="growth-wrap">
+      <h2 class="section-title">我的成长</h2>
+      <div id="companionPanel"></div>
+      <div class="growth-grid" id="growthGrid"></div>
+
+      <h2 class="section-title">野外考察 <small>沿考察路线解锁关卡，通关获得星数</small></h2>
+      <div class="exp-map" id="expMap"></div>
+
+      <h2 class="section-title">标本卡收集册 <small>答对一次即采集该种</small></h2>
+      <div class="collection" id="collectionBoard"></div>
+
+      <h2 class="section-title">成就</h2>
+      <div class="ach-grid" id="achGrid"></div>
+    </div>
+  </section>
+
+  <!-- ============ 图鉴入库 ============ -->
+  <section class="view hidden" id="view-ingest">
+    <div class="ingest-wrap">
+
+      <h2 class="section-title">
+        图鉴入库
+        <small>喂进新图鉴，自动拆分图片、匹配形态描述、增量扩充数据库</small>
+      </h2>
+
+      <!-- 上传区 -->
+      <div class="ingest-panel">
+        <h3 class="panel-title">① 上传图鉴 PDF</h3>
+        <div class="upload-row">
+          <label class="file-drop" id="fileDrop">
+            <input type="file" id="fileInput" accept=".pdf" hidden>
+            <span class="drop-icon">📕</span>
+            <span class="drop-text">点击选择 PDF，或把文件拖到这里</span>
+            <span class="drop-hint">扫描版图鉴同样支持（本地 OCR，无需联网）</span>
+          </label>
+          <div class="upload-side">
+            <label class="field">
+              <span>书名</span>
+              <input type="text" id="upTitle" placeholder="留空则自动识别">
+            </label>
+            <label class="field">
+              <span>作者</span>
+              <input type="text" id="upAuthors" placeholder="留空则自动识别">
+            </label>
+            <label class="field">
+              <span>页范围（可选）</span>
+              <input type="text" id="upPages" placeholder="如 1-120，留空处理全书">
+            </label>
+            <button class="btn primary" id="btnUpload" disabled>上传并开始入库</button>
+            <div id="uploadStatus" class="upload-status" hidden></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 本机图鉴扫描 -->
+      <div class="ingest-panel">
+        <h3 class="panel-title">② 从本机图鉴目录导入</h3>
+        <div class="scan-row">
+          <input type="text" id="scanFolder" value="D:\BaiduSyncdisk\电子书" spellcheck="false">
+          <button class="btn" id="btnScan">扫描目录</button>
+        </div>
+        <div id="scanResult" class="scan-result"></div>
+      </div>
+
+      <!-- 已入库书目 -->
+      <div class="ingest-panel">
+        <h3 class="panel-title">③ 已入库图鉴</h3>
+        <div id="bookList" class="book-list"></div>
+      </div>
+
+      <!-- 增量库总览 -->
+      <div class="ingest-panel">
+        <h3 class="panel-title">
+          ④ 增量库总览
+          <small class="panel-sub">多本图鉴合并后的库状态：谁贡献了什么、有多少重复被合并</small>
+        </h3>
+        <div id="libTotals" class="lib-totals"></div>
+        <div id="libBooks" class="lib-books"></div>
+        <h4 class="sub-title">跨书去重记录 <small>新图鉴进来时与已有物种的合并判定</small></h4>
+        <div id="libMerges" class="lib-merges"></div>
+      </div>
+
+      <!-- 任务队列 -->
+      <div class="ingest-panel">
+        <h3 class="panel-title">⑤ 处理队列</h3>
+        <div id="taskList" class="task-list"></div>
+      </div>
+
+    </div>
+  </section>
+
+</main>
+
+<script src="js/app.js?v=14"></script></body>
+</html>
+

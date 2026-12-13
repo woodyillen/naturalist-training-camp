@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-*
+*.bak
+*.bak_*
+work/
+_output/
+*.log
+
+# GitHub 单文件限制 100MB，exe 通过 Releases 分发
+*.exe
