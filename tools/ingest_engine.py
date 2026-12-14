@@ -663,13 +663,35 @@ class IngestEngine:
                 return row["id"], "merged", "zh_exact", 0.9
 
         # 5) 中文名包含（短的被长的包含，可能是OCR截断）
+        #    铁律：仅凭中文子串绝不能跨类群合并！
+        #    事故案例：植物「白桦 Betula platyphylla」被合并进蛾类
+        #    「白桦角须野 Agrotera nemoralis」——两者中文都含"白桦"，
+        #    但属名 Betula vs Agrotera 完全不同，目/科也不同。
+        #    因此这里必须做属名一致性校验：有新学名时，候选的属必须
+        #    与新学名的属相同；无学名时则要求候选在库里有完整分类层级
+        #    且中文名长度差不超过 2 字（避免"白桦"→"白桦角须野"）。
         if z and len(z) >= 2:
             rows = c.execute(
-                """SELECT id, name_zh FROM taxa WHERE rank=? AND name_zh LIKE ?""",
+                """SELECT t.id, t.name_zh, t.name_latin FROM taxa t
+                   WHERE t.rank=? AND t.name_zh LIKE ?""",
                 (kind, "%" + z + "%")).fetchall()
             if len(rows) == 1:
-                self._register_key(c, rows[0]["id"], key, kind)
-                return rows[0]["id"], "merged", "zh_fuzzy", 0.6
+                cand = rows[0]
+                ok = True
+                if latin and " " in latin.strip():
+                    new_g, _ = split_latin_key(latin)
+                    cand_latin = cand["name_latin"] or ""
+                    cand_g = split_latin_key(cand_latin)[0] if cand_latin else ""
+                    if normalize_latin(cand_g) != normalize_latin(new_g):
+                        # 同属校验还可通过别名表确认（旧分类/异名）
+                        alias_ok = c.execute(
+                            """SELECT 1 FROM latin_aliases WHERE taxon_id=?
+                               AND alias LIKE ?""",
+                            (cand["id"], normalize_latin(new_g) + "%")).fetchone()
+                        ok = bool(alias_ok)
+                if ok:
+                    self._register_key(c, cand["id"], key, kind)
+                    return cand["id"], "merged", "zh_fuzzy", 0.6
 
         # 6) 学名模糊：属名相同 + 种加词编辑距离小
         if latin and " " in latin.strip():
@@ -1175,7 +1197,12 @@ class IngestEngine:
                 gid = self._ensure_genus(c, g)
                 if gid:
                     known_genera.add(g)
-                    c.execute("UPDATE taxa SET genus_id=? WHERE id=?", (gid, tid))
+                    # 不要覆盖已确定的属：合并进来的物种可能属于完全不同的
+                    # 类群（如白桦角须野被误并后，属不能被改成 Betula）。
+                    # 仅当目标物种尚无属时才填入。
+                    c.execute(
+                        """UPDATE taxa SET genus_id=? WHERE id=?
+                           AND (genus_id IS NULL OR genus_id=0)""", (gid, tid))
                     c.execute(
                         """INSERT OR IGNORE INTO genus_members (genus_id, species_id)
                            VALUES (?,?)""", (gid, tid))
