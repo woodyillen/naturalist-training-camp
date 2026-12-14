@@ -323,9 +323,43 @@ def detect_layout_profile(page_images, ocr_items_per_page):
 # 引擎
 # ============================================================
 
-# 并行 OCR 的线程数。实测（12 核）：并行 12 路 × 每会话 1 线程最快，
-# 约 3 秒/页；默认串行的单会话会吃满所有核心、约 6 秒/页。
+# 并行 OCR 的线程数。
+# 关键教训：每路 OCR 是一份独立的 RapidOCR/ONNX 模型（检测+识别+方向，
+# 约 150~250MB），再加上预取的图像（200dpi 每页约 11MB）。原先按 CPU 核
+# 数无脑开 12 路，在只剩 2GB 可用内存的机器上会被系统 OOM 直接杀掉进程，
+# 表现为「入库频繁失败/中断/续跑」。现在按**可用内存**动态收敛并发数。
 # 每会话线程数由 ocr_engine 的 NATURALIST_OCR_THREADS 控制（默认 1）。
+def _available_memory_gb():
+    """返回当前可用物理内存（GB）；取不到时返回 None。"""
+    try:
+        import psutil  # 可选依赖，打包环境通常没有
+        return psutil.virtual_memory().available / (1024 ** 3)
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return stat.ullAvailPhys / (1024 ** 3)
+        except Exception:
+            pass
+    return None
+
+
 def _ocr_workers():
     env = os.environ.get("NATURALIST_OCR_WORKERS")
     if env:
@@ -333,7 +367,15 @@ def _ocr_workers():
             return max(1, min(16, int(env)))
         except ValueError:
             pass
-    return max(1, min(12, (os.cpu_count() or 2)))
+    cores = max(1, min(12, (os.cpu_count() or 2)))
+    avail = _available_memory_gb()
+    if avail is None:
+        return min(cores, 2)  # 无法确定内存时保守取值
+    # 每路预留 0.7GB（模型 + 预取图 + ONNX 运行时开销），
+    # 并始终给系统留 1GB 余量，避免把可用内存吃满触发 OOM。
+    budget = max(0.0, avail - 1.0)
+    by_mem = max(1, int(budget / 0.7))
+    return max(1, min(cores, by_mem, 4))
 
 
 class _PagePrefetch:
@@ -368,6 +410,11 @@ class _PagePrefetch:
     def _fill(self):
         """在主线程渲染后续页（有界预取），再把 OCR 提交到线程池。"""
         while self.pos < len(self.pnos) and len(self.futures) < self.max_pending:
+            # 运行时内存保护：可用内存低于 0.8GB 时停止预取，
+            # 避免和其他程序抢内存导致 OCR 进程被系统 OOM 杀掉。
+            avail = _available_memory_gb()
+            if avail is not None and avail < 0.8 and self.futures:
+                break
             pno = self.pnos[self.pos]
             page_path = self.eng._page_cache_path(self.slug, pno)
             img = self.eng._render(self.doc, pno, self.dpi)
@@ -437,6 +484,16 @@ class IngestEngine:
         with open(os.path.join(self.root, "db", "schema.sql"), "r",
                   encoding="utf-8") as f:
             c.executescript(f.read())
+
+    def _diag(self, msg):
+        """轻量诊断日志：写到 data/work/ingest_diag.log，便于定位崩溃点。"""
+        try:
+            p = os.path.join(WORK, "ingest_diag.log")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+        except Exception:
+            pass
 
     # ---------- 任务 ----------
     def submit(self, pdf_path, title=None, authors=None, publisher=None,
@@ -761,6 +818,9 @@ class IngestEngine:
                           pages_total=total, started_at=time.strftime("%Y-%m-%d %H:%M:%S"),
                           message="正在探测版式")
             c.commit()
+            self._diag("run job=%s total=%s pages=%s workers=%s avail=%.2fGB"
+                       % (job_id, total, pages, _ocr_workers(),
+                          _available_memory_gb() or -1))
 
             rng = self._page_range(total, pages)
 
@@ -813,6 +873,11 @@ class IngestEngine:
                     # 进度输出（每 10 页或每 30 秒）
                     if stats["pages"] % 10 == 0:
                         el = time.time() - t0
+                        self._diag("job=%s p%d/%d new=%d merge=%d chars=%d plates=%d %ds avail=%.2fGB"
+                                   % (job_id, stats["pages"], total_pages,
+                                      stats["taxa_new"], stats["taxa_merged"],
+                                      stats["chars_new"], stats["plates_new"],
+                                      el, _available_memory_gb() or -1))
                         print("  p%d/%d  新种=%d 合并=%d 特征=%d 图=%d 图版=%d  %ds"
                               % (stats["pages"], total_pages, stats["taxa_new"],
                                  stats["taxa_merged"], stats["chars_new"],
@@ -867,6 +932,9 @@ class IngestEngine:
                        stats.get("rejected", 0)))
                 return stats
 
+            self._diag("job=%s DONE pages=%d/%d new=%d merge=%d chars=%d plates=%d"
+                       % (job_id, stats["pages"], total_pages, stats["taxa_new"],
+                          stats["taxa_merged"], stats["chars_new"], stats["plates_new"]))
             self._set_job(c, job_id, stage="done", status="done",
                           taxa_new=stats["taxa_new"], taxa_merged=stats["taxa_merged"],
                           taxa_updated=stats["taxa_hit"],
@@ -885,6 +953,7 @@ class IngestEngine:
             doc.close()
             return stats
         except Exception as ex:
+            self._diag("job=%s FAILED: %r" % (job_id, ex))
             try:
                 self._set_job(c, job_id, status="failed", stage="error",
                               error=str(ex), message="失败: %s" % ex,

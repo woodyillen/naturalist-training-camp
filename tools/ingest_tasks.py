@@ -206,6 +206,12 @@ def _friendly_error(raw, returncode=None):
     return txt[-1200:]
 
 
+# OCR 是内存/CPU 密集型：多个入库子进程并行会同时加载多份 ONNX 模型，
+# 在 16GB 但仅剩 2GB 可用的机器上必然 OOM（表现为任务频繁中断/失败）。
+# 同一时刻只允许一个任务真正跑，其余排队等待。
+_INGEST_GATE = threading.Lock()
+
+
 def run_task(tid):
     """
     后台线程入口：以子进程方式跑摄取。
@@ -225,7 +231,22 @@ def run_task(tid):
     if not task:
         return
 
-    # 文件不存在时给出明确错误，而不是让子进程抛 PermissionError
+    # 排队等锁：同时只允许一个入库子进程运行（OCR 极吃内存）。
+    # 等待期间状态保持 queued，前端会显示「排队中」。
+    TASKS.update(tid, status="queued", progress="正在等待其他入库任务完成…")
+    _INGEST_GATE.acquire()
+    try:
+        # 等待期间用户可能点了取消/或另一线程已处理，重新读取状态
+        cur = TASKS.get(tid)
+        if not cur or cur.get("status") in ("cancelled", "done"):
+            return
+        return _run_task_locked(tid, cur)
+    finally:
+        _INGEST_GATE.release()
+
+
+def _run_task_locked(tid, task):
+    """持有入库锁时的实际执行逻辑（从 run_task 拆出）。"""
     if not os.path.exists(task["pdf"]):
         TASKS.update(tid, status="failed", finished_at=time.time(),
                      error="找不到 PDF 文件（可能已被删除）：%s" % task["pdf"])

@@ -111,6 +111,7 @@ def main():
                 f.write("worker argv=%r frozen=%s meipass=%s\n"
                         % (sys.argv[i + 1:], FROZEN,
                            getattr(sys, "_MEIPASS", "")))
+                f.flush()
         except Exception:
             pass
         try:
