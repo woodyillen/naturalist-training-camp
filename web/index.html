@@ -39,6 +39,28 @@
   <section class="view" id="view-home">
     <div class="stats-row" id="statsRow"></div>
 
+    <!-- 物种查询（多条件组合） -->
+    <details class="query-panel" id="queryPanel">
+      <summary>🔍 物种查询 <span class="query-hint">按名称 / 分类 / 图鉴 / 特征 / 分布组合检索</span></summary>
+      <div class="query-body">
+        <div class="query-form">
+          <label>中文名 / 学名<input type="search" id="qName" placeholder="如：日本双棘长蠹、Sinoxylon"></label>
+          <label>目<select id="qOrder"><option value="">全部</option></select></label>
+          <label>科<select id="qFamily"><option value="">全部</option></select></label>
+          <label>属<select id="qGenus"><option value="">全部</option></select></label>
+          <label>图鉴<select id="qBook"><option value="">全部</option></select></label>
+          <label>识别特征<input type="search" id="qChar" placeholder="如：鞘翅、触角"></label>
+          <label>分布<input type="search" id="qDist" placeholder="如：北京、云南"></label>
+        </div>
+        <div class="query-actions">
+          <button class="btn primary sm" id="qSearch">查询</button>
+          <button class="btn ghost sm" id="qReset">重置</button>
+          <span class="query-count" id="qCount"></span>
+        </div>
+        <div class="query-results" id="qResults"></div>
+      </div>
+    </details>
+
     <div class="toolbar">
       <div class="search-wrap">
         <input type="search" id="searchInput" placeholder="搜索中文名 / 学名 / 特征…">
@@ -250,6 +272,6 @@
 
 </main>
 
-<script src="js/app.js?v=15"></script></body>
+<script src="js/app.js?v=16"></script></body>
 </html>
 

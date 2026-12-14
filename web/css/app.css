@@ -198,6 +198,54 @@ select:focus, input:focus { border-color: var(--green); }
 }
 .stat .lbl { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
 
+/* ---- 物种查询面板 ---- */
+.query-panel {
+  background: var(--surface); border: 1px solid var(--line-soft);
+  border-radius: var(--radius); margin-bottom: 14px; overflow: hidden;
+}
+.query-panel > summary {
+  cursor: pointer; padding: 11px 16px; font-family: var(--serif);
+  font-size: 14px; font-weight: 600; color: var(--green-dk);
+  list-style: none; user-select: none;
+}
+.query-panel > summary::-webkit-details-marker { display: none; }
+.query-panel > summary::before { content: '▸ '; color: var(--green); }
+.query-panel[open] > summary::before { content: '▾ '; }
+.query-panel[open] > summary { border-bottom: 1px solid var(--line-soft); }
+.query-hint { font-family: var(--sans); font-size: 11px; font-weight: 400; color: var(--ink-3); margin-left: 8px; }
+.query-body { padding: 14px 16px 16px; }
+.query-form {
+  display: grid; gap: 10px 12px;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+}
+.query-form label {
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 11px; color: var(--ink-2); font-weight: 600;
+}
+.query-form input, .query-form select { width: 100%; font-weight: 400; }
+.query-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.query-count { font-size: 11.5px; color: var(--ink-3); margin-left: 6px; }
+.query-results {
+  margin-top: 12px; max-height: 420px; overflow-y: auto;
+  display: grid; gap: 8px;
+}
+.qr-item {
+  display: flex; align-items: center; gap: 10px; padding: 7px 10px;
+  background: var(--surface-2); border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); cursor: pointer;
+}
+.qr-item:hover { border-color: var(--green); background: var(--green-lt); }
+.qr-thumb {
+  width: 46px; height: 46px; flex: none; border-radius: 6px;
+  background: var(--bg-alt) center/cover no-repeat;
+  display: grid; place-items: center; font-size: 18px; color: var(--ink-3);
+}
+.qr-main { flex: 1; min-width: 0; }
+.qr-zh { font-size: 13px; font-weight: 600; color: var(--ink); }
+.qr-la { font-size: 10.5px; font-style: italic; color: var(--ink-3); margin-top: 2px; }
+.qr-meta { font-size: 10.5px; color: var(--ink-3); margin-top: 3px; }
+.qr-go { font-size: 11px; color: var(--green); flex: none; }
+
 .toolbar {
   display: flex; gap: 12px; align-items: center; margin-bottom: 16px;
   flex-wrap: wrap;

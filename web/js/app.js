@@ -1423,7 +1423,7 @@ function openLightbox(src, caption = '') {
   const box = $('#imgLightbox');
   const img = $('#lbImage');
   if (!box || !img || !src) return;
-  img.src = assetUrl(src);
+  img.src = src;  // 调用方已通过 assetUrl() 转换
   img.alt = caption || '放大图片';
   $('#lbCaption').textContent = caption || '';
   lbReset();
@@ -1528,10 +1528,94 @@ function bindImageZoom(container) {
   });
 }
 
+/* ---------- 物种查询（多条件组合） ---------- */
+const QF = { loaded: false };
+
+async function loadQueryFilters() {
+  if (QF.loaded) return;
+  try {
+    const d = await api('/api/query/filters');
+    const fill = (sel, rows, label) => {
+      if (!sel) return;
+      sel.innerHTML = '<option value="">全部' + label + '</option>' +
+        rows.map(r => `<option value="${r.id}">${esc(r.name_zh) || esc(r.name_latin)}</option>`).join('');
+    };
+    fill($('#qOrder'), d.orders, '目');
+    fill($('#qFamily'), d.families, '科');
+    const gen = $('#qGenus');
+    if (gen) gen.innerHTML = '<option value="">全部属</option>' +
+      d.genera.map(g => `<option value="${g.id}">${esc(g.name_zh || g.name_latin)}</option>`).join('');
+    const bk = $('#qBook');
+    if (bk) bk.innerHTML = '<option value="">全部图鉴</option>' +
+      d.books.map(b => `<option value="${b.id}">${esc(b.title)}</option>`).join('');
+    QF.loaded = true;
+  } catch (e) { console.warn('query filters', e); }
+}
+
+async function runQuery() {
+  const box = $('#qResults');
+  const count = $('#qCount');
+  if (!box) return;
+  const params = new URLSearchParams();
+  const map = { q: '#qName', order: '#qOrder', family: '#qFamily', genus: '#qGenus',
+                book: '#qBook', char: '#qChar', dist: '#qDist' };
+  for (const [key, sel] of Object.entries(map)) {
+    const el = $(sel);
+    if (el && el.value.trim()) params.set(key, el.value.trim());
+  }
+  box.innerHTML = '<div class="hint">查询中…</div>';
+  count.textContent = '';
+  try {
+    const d = await api('/api/query/species?' + params.toString());
+    count.textContent = `找到 ${d.count} 种`;
+    if (!d.items.length) {
+      box.innerHTML = '<div class="hint">没有符合条件的物种，试试放宽筛选条件。</div>';
+      return;
+    }
+    box.innerHTML = d.items.map(it => `
+      <div class="qr-item" data-taxon="${it.id}">
+        <div class="qr-thumb" ${it.image
+          ? `style="background-image:url('${assetUrl(it.image)}')"` : ''}>${it.image ? '' : '🪲'}</div>
+        <div class="qr-main">
+          <div class="qr-zh">${esc(it.name_zh || '—')}</div>
+          <div class="qr-la">${esc(it.name_latin || '')}</div>
+          <div class="qr-meta">${it.n_chars || 0} 条特征${it.distribution_cn ? ' · ' + esc(it.distribution_cn) : ''}${it.habitat ? ' · ' + esc(it.habitat) : ''}</div>
+        </div>
+        <div class="qr-go">查看详情 →</div>
+      </div>`).join('');
+    $$('.qr-item', box).forEach(el => {
+      el.onclick = () => {
+        switchView('home');
+        selectTaxon(Number(el.dataset.taxon));
+        const panel = $('#detailPanel');
+        if (panel) setTimeout(() => panel.scrollIntoView({ behavior: 'smooth', block: 'center' }), 150);
+      };
+    });
+  } catch (e) {
+    count.textContent = '';
+    box.innerHTML = `<div class="hint err">查询失败：${esc(e.message)}</div>`;
+  }
+}
+
 /* ---------- 初始化 ---------- */
 function init() {
   $$('.tab').forEach(t => { t.onclick = () => switchView(t.dataset.view); });
   setupLightbox();
+
+  // 物种查询面板
+  const qp = $('#queryPanel');
+  if (qp) {
+    qp.addEventListener('toggle', () => { if (qp.open) loadQueryFilters(); });
+    $('#qSearch').onclick = runQuery;
+    $('#qReset').onclick = () => {
+      $$('.query-form input, .query-form select').forEach(el => { el.value = ''; });
+      $('#qResults').innerHTML = '';
+      $('#qCount').textContent = '';
+    };
+    $$('.query-form input', qp).forEach(el => {
+      el.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); runQuery(); } };
+    });
+  }
 
   let t = null;
   $('#searchInput').oninput = () => {

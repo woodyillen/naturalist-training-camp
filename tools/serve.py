@@ -350,6 +350,65 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"items": []})
             return self._send_json({"items": dao.search_characters(conn, kw)})
 
+        if p == "/api/query/filters":
+            """查询面板用：返回目/科/属/图鉴下拉选项。"""
+            conn = dao.connect()
+            try:
+                orders = dao.rows_to_dicts(conn.execute(
+                    "SELECT id,name_zh FROM taxa WHERE rank='order' AND name_zh<>'' ORDER BY name_zh"))
+                families = dao.rows_to_dicts(conn.execute(
+                    "SELECT id,name_zh FROM taxa WHERE rank='family' AND name_zh<>'' ORDER BY name_zh"))
+                genera = dao.rows_to_dicts(conn.execute(
+                    "SELECT id,name_zh,name_latin FROM taxa WHERE rank='genus' ORDER BY name_zh"))
+                books = dao.rows_to_dicts(conn.execute(
+                    "SELECT id,title FROM books ORDER BY title"))
+                return self._send_json({"orders": orders, "families": families,
+                                        "genera": genera, "books": books})
+            finally:
+                conn.close()
+
+        if p == "/api/query/species":
+            """多条件物种查询：名称 / 学名 / 目 / 科 / 属 / 图鉴 / 特征 / 分布。"""
+            conn = dao.connect()
+            try:
+                kw = (q.get("q") or [""])[0].strip()
+                where = ["t.rank = 'species'"]
+                args = []
+                if kw:
+                    where.append("(t.name_zh LIKE ? OR t.name_latin LIKE ? OR t.name_en LIKE ?)")
+                    like = f"%{kw}%"
+                    args += [like, like, like]
+                for key, col in (("order", "t.order_id"), ("family", "t.family_id"),
+                                 ("genus", "t.genus_id")):
+                    v = (q.get(key) or [""])[0]
+                    if v.isdigit():
+                        where.append(f"{col} = ?")
+                        args.append(int(v))
+                book = (q.get("book") or [""])[0]
+                if book.isdigit():
+                    where.append("EXISTS (SELECT 1 FROM taxon_sources ts WHERE ts.taxon_id=t.id AND ts.book_id=?)")
+                    args.append(int(book))
+                char = (q.get("char") or [""])[0].strip()
+                if char:
+                    where.append("EXISTS (SELECT 1 FROM characters c WHERE c.taxon_id=t.id AND c.char_text LIKE ?)")
+                    args.append(f"%{char}%")
+                dist = (q.get("dist") or [""])[0].strip()
+                if dist:
+                    where.append("(t.distribution_cn LIKE ? OR t.distribution_global LIKE ?)")
+                    args.append(f"%{dist}%"); args.append(f"%{dist}%")
+                limit = min(500, int((q.get("limit") or ["120"])[0]))
+                sql = """SELECT t.id,t.name_zh,t.name_latin,t.rank,t.order_id,t.family_id,
+                        t.genus_id,t.distribution_cn,t.habitat,t.rarity,
+                        (SELECT i.file_path FROM images i WHERE i.taxon_id=t.id AND i.is_hero=1
+                           AND i.file_path LIKE 'assets/figures/%' LIMIT 1) AS image,
+                        (SELECT COUNT(*) FROM characters c WHERE c.taxon_id=t.id) AS n_chars
+                 FROM taxa t WHERE """ + " AND ".join(where) + " ORDER BY t.name_zh LIMIT ?"
+                args.append(limit)
+                items = dao.rows_to_dicts(conn.execute(sql, args))
+                return self._send_json({"items": items, "count": len(items)})
+            finally:
+                conn.close()
+
         if p == "/api/taxa":
             conn = dao.connect()
             kw = (q.get("q") or [None])[0]
