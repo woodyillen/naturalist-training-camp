@@ -81,6 +81,27 @@ _LATIN_FIXUPS = [
 
 _ZH_PUNCT = "·・。、，,;；:：!！?？()（）[]【】\"“”‘’<>《》"
 
+# OCR 对昆虫名生僻字的稳定误识别：成词环境修正（入库时即时应用）
+# 注意只替换明确的构词组合，避免把「臭椿」（寄主植物）改成「臭蝽」。
+_ZH_OCR_FIXUPS = [
+    ("皮囊", "皮蠹"), ("长囊", "长蠹"), ("小囊", "小蠹"),
+    ("梢小囊", "梢小蠹"), ("木囊蛾", "木蠹蛾"),
+    ("窃蠢", "窃蠹"),
+    ("袋娥", "袋蛾"), ("菜娥", "菜蛾"), ("绢娥", "绢蛾"),
+    ("凤娥", "凤蛾"), ("天娥", "天蛾"), ("夜娥", "夜蛾"),
+    ("刺蛾娥", "刺蛾"),
+]
+
+
+def fix_zh_ocr(name):
+    """修正中文名里的生僻字 OCR 误识别，其余原样返回。"""
+    if not name:
+        return name
+    s = str(name)
+    for wrong, right in _ZH_OCR_FIXUPS:
+        s = s.replace(wrong, right)
+    return s
+
 
 def normalize_latin(name):
     """
@@ -106,10 +127,10 @@ def normalize_latin(name):
 
 
 def normalize_zh(name):
-    """中文名归一化 -> 去标点空白，便于同名比对。"""
+    """中文名归一化 -> 先修正 OCR 生僻字，再去标点空白，便于同名比对。"""
     if not name:
         return ""
-    s = name.strip()
+    s = fix_zh_ocr(name.strip())
     for ch in _ZH_PUNCT:
         s = s.replace(ch, "")
     s = re.sub(r"\s+", "", s)
