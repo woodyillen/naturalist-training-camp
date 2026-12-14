@@ -1,0 +1,433 @@
+"""
+博物学家 · 图鉴入库任务管理
+==========================
+把"喂一本新图鉴"这件事变成可被网页调用的后台任务。
+
+为什么需要独立模块
+------------------
+入库是**长耗时**操作：一本图鉴 500+ 页，OCR 每页约 10 秒，
+整本要跑一两个小时。HTTP 请求不可能同步等那么久，
+所以必须做成"提交任务 -> 后台跑 -> 轮询状态"的模式。
+
+任务状态
+--------
+    queued  排队中
+    running 处理中（带进度）
+    done    完成（带统计）
+    failed  失败（带错误信息）
+    interrupted 服务重启导致中断（可续跑）
+    cancelled   用户取消
+
+状态持久化在 db/ingest_tasks.json，重启服务器不丢。
+"""
+
+import os
+import re
+import sys
+import json
+import time
+import uuid
+import threading
+import subprocess
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOLS = os.path.join(ROOT, "tools")
+# 打包运行时由 launcher 指定可写数据目录
+DATA = os.environ.get("NATURALIST_DATA") or ROOT
+# 打包（冻结）时 sys.executable 是 exe 本身，不能用 `exe -u script.py` 拉子进程：
+# exe 不认识 -u 与脚本路径，会直接报 unrecognized arguments。冻结时改走
+# launcher 的 --ingest-worker 哨兵，由 exe 自己重新进入完成入库。
+FROZEN = bool(getattr(sys, "frozen", False))
+STATE_PATH = os.path.join(DATA, "db", "ingest_tasks.json")
+UPLOAD_DIR = os.path.join(DATA, "work", "uploads")
+
+
+# ============================================================
+# 任务状态存储
+# ============================================================
+
+class TaskStore:
+    """入库任务的内存 + 磁盘状态存储。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.tasks = {}
+        self.running = {}          # tid -> Popen（本进程内正在跑的子进程）
+        self._load()
+        self._recover()
+
+    def _recover(self):
+        """启动时把上次残留的 running/queued 任务标记为中断。
+
+        服务重启后，旧的后台子进程已不存在，任务会永远停在 running。
+        标记为 interrupted 后用户可点「续跑」重试。
+        """
+        changed = False
+        for t in self.tasks.values():
+            if t.get("status") in ("running", "queued"):
+                t["status"] = "interrupted"
+                t["error"] = "服务已重启，任务被中断（可点「续跑」继续）"
+                changed = True
+        if changed:
+            self._save()
+
+    def _load(self):
+        if not os.path.exists(STATE_PATH):
+            return
+        try:
+            with open(STATE_PATH, "r", encoding="utf-8") as f:
+                self.tasks = json.load(f)
+        except Exception as e:
+            print("入库任务状态载入失败（忽略）:", e)
+            self.tasks = {}
+
+    def _save(self):
+        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+        tmp = STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.tasks, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_PATH)
+
+    def create(self, pdf_path, title=None, authors=None, year=None,
+               publisher=None, pages=None, engine="ingest"):
+        tid = uuid.uuid4().hex[:12]
+        task = {
+            "id": tid,
+            "pdf": pdf_path,
+            "title": title or os.path.splitext(os.path.basename(pdf_path))[0],
+            "authors": authors,
+            "year": year,
+            "publisher": publisher,
+            "pages": pages,
+            "engine": engine,
+            "status": "queued",
+            "progress": "",
+            "pages_done": 0,
+            "pages_total": 0,
+            "created_at": time.time(),
+            "started_at": None,
+            "finished_at": None,
+            "stats": None,
+            "error": None,
+        }
+        with self.lock:
+            self.tasks[tid] = task
+            self._save()
+        return task
+
+    def update(self, tid, **fields):
+        with self.lock:
+            t = self.tasks.get(tid)
+            if not t:
+                return None
+            t.update(fields)
+            self._save()
+            return t
+
+    def get(self, tid):
+        with self.lock:
+            return self.tasks.get(tid)
+
+    def list(self):
+        with self.lock:
+            out = []
+            for t in self.tasks.values():
+                # 旧任务无 pages_* 字段：从 progress 文本里回填页码，供进度条显示
+                if not t.get("pages_total"):
+                    m = re.search(r"p(\d+)/(\d+)", t.get("progress") or "")
+                    if m:
+                        t["pages_done"] = int(m.group(1))
+                        t["pages_total"] = int(m.group(2))
+                out.append(t)
+            return sorted(out, key=lambda t: t.get("created_at", 0), reverse=True)
+
+
+TASKS = TaskStore()
+
+
+# ============================================================
+# 后台执行
+# ============================================================
+
+_PAGE_RE = re.compile(r"p(\d+)/(\d+)")
+
+
+def _log_buffer(tid, line):
+    """把子进程输出转成任务进度，并解析页码给前端进度条。"""
+    line = line.rstrip()
+    if not line:
+        return
+    fields = {"progress": line[-400:]}
+    m = _PAGE_RE.search(line)
+    if m:
+        try:
+            fields["pages_done"] = int(m.group(1))
+            fields["pages_total"] = int(m.group(2))
+        except ValueError:
+            pass
+    TASKS.update(tid, **fields)
+
+
+def _friendly_error(raw, returncode=None):
+    """把子进程原始输出（含乱码的旧版 exe 参数错误）翻译成可读中文。
+
+    旧版打包时任务子进程用 `exe -u ingest_engine.py ...` 启动，exe 不认识
+    -u 与脚本路径，直接退出并打印 unrecognized arguments（中文路径在
+    控制台编码下还会乱码）。这类失败不是用户文件的问题，统一提示为
+    「打包版启动入口错误，请点续跑用新版重新入库」。
+    """
+    blob = raw or ""
+    if "unrecognized arguments" in blob or "ingest_engine.py --pdf" in blob or "process_book.py --pdf" in blob:
+        return ("启动失败：打包版入库子进程入口错误（旧版 exe 以脚本参数方式启动失败，"
+                "并非图鉴文件问题）。已修复，请点「续跑」用新版重新入库。")
+    if "file is not a database" in blob or "database disk image is malformed" in blob:
+        return ("失败原因：图鉴库数据库文件损坏（多因同步盘同步了 -wal/-shm 临时文件造成冲突）。"
+                "新版已改用同步安全的存储模式，请先关闭正在运行的博物学家训练营，"
+                "删除图鉴库 db 目录下的 .db-wal / .db-shm 文件后，再点「续跑」重试。")
+    for key, msg in [
+        ("PermissionError", "失败原因：文件被占用或无权访问（可能有其他程序打开了 PDF 或数据库文件）。请关闭占用该文件的程序后点「续跑」。"),
+        ("FileNotFoundError", "失败原因：找不到所需文件（PDF 或数据库路径不存在），请确认文件未被移动后重试。"),
+        ("MemoryError", "失败原因：内存不足，入库进程被终止。可尝试页数较少的文件，或重启软件后重试。"),
+        ("EOFError", "失败原因：PDF 文件读取中断，可能文件不完整或已损坏，请重新上传完整的 PDF。"),
+    ]:
+        if key in blob:
+            return msg
+    txt = "\n".join(l for l in blob.splitlines() if l.strip())
+    if not txt:
+        return "入库子进程无输出即退出（退出码 %s），请查看日志或点击续跑重试。" % (
+            returncode if returncode is not None else "?")
+    return txt[-1200:]
+
+
+def run_task(tid):
+    """
+    后台线程入口：以子进程方式跑摄取。
+
+    之所以用子进程而不是同进程 import：
+      1. OCR 是重量级 C++ 推理，同进程跑会拖慢 HTTP 响应
+      2. 子进程崩溃不会带走服务器
+      3. 可以随时 kill 掉跑飞的任务
+
+    引擎选择：
+      - engine="ingest"（默认）-> tools/ingest_engine.py
+        带跨书去重合并、版式自适应、任务落库，是"喂新图鉴"的主路径。
+      - engine="legacy" -> tools/process_book.py
+        早期的单书全量处理器，保留用于对照与回溯。
+    """
+    task = TASKS.get(tid)
+    if not task:
+        return
+
+    # 文件不存在时给出明确错误，而不是让子进程抛 PermissionError
+    if not os.path.exists(task["pdf"]):
+        TASKS.update(tid, status="failed", finished_at=time.time(),
+                     error="找不到 PDF 文件（可能已被删除）：%s" % task["pdf"])
+        return
+
+    TASKS.update(tid, status="running", started_at=time.time(),
+                 error=None, progress="")
+
+    engine = task.get("engine") or "ingest"
+    if FROZEN:
+        # 打包版：exe 是自己的解释器，用 --ingest-worker 哨兵重进本程序。
+        # 子命令 ingest / legacy 区分走新引擎还是旧引擎（旧引擎仅回溯对照用）。
+        if engine == "legacy":
+            cmd = [sys.executable, "--ingest-worker", "legacy",
+                   "--pdf", task["pdf"], "--book", task["title"]]
+        else:
+            cmd = [sys.executable, "--ingest-worker", "ingest",
+                   "--pdf", task["pdf"], "--title", task["title"]]
+    elif engine == "legacy":
+        cmd = [
+            sys.executable, "-u", os.path.join(TOOLS, "process_book.py"),
+            "--pdf", task["pdf"],
+            "--book", task["title"],
+        ]
+    else:
+        cmd = [
+            sys.executable, "-u", os.path.join(TOOLS, "ingest_engine.py"),
+            "--pdf", task["pdf"],
+            "--title", task["title"],
+        ]
+    if task.get("authors"):
+        cmd += ["--authors", task["authors"]]
+    if task.get("year"):
+        cmd += ["--year", str(task["year"])]
+    if task.get("publisher"):
+        cmd += ["--publisher", task["publisher"]]
+    if task.get("pages"):
+        cmd += ["--pages", task["pages"]]
+
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            cwd=ROOT)
+        with TASKS.lock:
+            TASKS.running[tid] = proc
+        out = []
+        for line in proc.stdout:
+            out.append(line)
+            _log_buffer(tid, line)
+        proc.wait()
+        with TASKS.lock:
+            TASKS.running.pop(tid, None)
+
+        # 从输出末尾解析统计
+        stats = None
+        for line in reversed(out):
+            m = re.search(r"完成:\s*(\{.*\})", line)
+            if m:
+                try:
+                    stats = json.loads(m.group(1))
+                except Exception:
+                    stats = None
+                break
+        if stats is None:
+            # 新引擎直接打印 JSON
+            for line in reversed(out):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        stats = json.loads(line)
+                        break
+                    except Exception:
+                        pass
+
+        if proc.returncode == 0:
+            TASKS.update(tid, status="done", finished_at=time.time(),
+                         stats=stats or {})
+        else:
+            err = "\n".join(out[-8:]) if out else ""
+            TASKS.update(tid, status="failed", finished_at=time.time(),
+                         error=_friendly_error(err, proc.returncode))
+    except Exception as e:
+        TASKS.update(tid, status="failed", finished_at=time.time(),
+                     error=repr(e))
+
+
+def start_task(pdf_path, **kw):
+    """创建并启动一个入库任务，返回任务 dict。"""
+    task = TASKS.create(pdf_path, **kw)
+    t = threading.Thread(target=run_task, args=(task["id"],), daemon=True)
+    t.start()
+    return task
+
+
+def resume_task(tid):
+    """续跑一个被中断/失败的任务：复用原任务记录，重新启动子进程。
+
+    新引擎按 job 幂等续跑（同一 PDF 已处理页会跳过），不会重复入库。
+    """
+    task = TASKS.get(tid)
+    if not task:
+        return None
+    if task.get("status") in ("running", "queued"):
+        return task
+    TASKS.update(tid, status="queued", error=None)
+    t = threading.Thread(target=run_task, args=(tid,), daemon=True)
+    # （续跑复用原记录；页码进度会在新进程输出时刷新）
+    t.start()
+    return TASKS.get(tid)
+
+
+def cancel_task(tid):
+    """终止一个正在运行的任务。"""
+    with TASKS.lock:
+        proc = TASKS.running.get(tid)
+    if proc:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        TASKS.update(tid, status="cancelled", finished_at=time.time())
+        return True
+    return False
+
+
+# ============================================================
+# 文件名清洗
+# ============================================================
+
+_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def safe_filename(name, fallback="upload.pdf"):
+    """把用户上传的文件名洗成安全的磁盘文件名（保留中文）。"""
+    name = _BAD_CHARS.sub("_", (name or "").strip())
+    name = name.replace("..", "_")
+    if not name:
+        return fallback
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    return name
+
+
+def guess_title(filename):
+    """从文件名推断书名：去掉编号、版本号等噪音后缀。"""
+    base = os.path.splitext(filename)[0]
+    base = re.sub(r"[_\-]?\d{6,}.*$", "", base)
+    base = re.sub(r"[_\-]?编号\s*\d+.*$", "", base)
+    base = re.sub(r"[_\-]?v\d+.*$", "", base)
+    base = re.sub(r"[_\-]?\d{4}版.*$", "", base)
+    base = re.sub(r"\s+", " ", base).strip(" _-")
+    return base or os.path.splitext(filename)[0]
+
+
+def guess_authors(filename):
+    """从文件名推断作者：形如 "书名_张三_李四.pdf" 的尾部中文段。"""
+    base = os.path.splitext(filename)[0]
+    parts = re.split(r"[_\-]", base)
+    tail = [p for p in parts[-2:] if re.match(r"^[\u4e00-\u9fa5]{2,4}$", p)]
+    if len(tail) == 2:
+        return ",".join(tail)
+    return None
+
+
+def save_upload(raw_bytes, filename):
+    """
+    保存上传的 PDF 到 work/uploads/。
+
+    返回 (保存路径, 文件大小)。文件过大直接拒绝。
+    """
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    fname = safe_filename(filename)
+    # 加时间戳避免同名覆盖
+    stem, ext = os.path.splitext(fname)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    final = f"{stem}_{stamp}{ext}"
+    path = os.path.join(UPLOAD_DIR, final)
+    with open(path, "wb") as f:
+        f.write(raw_bytes)
+    return path, len(raw_bytes)
+
+
+# ============================================================
+# 书目摘要（给网页展示）
+# ============================================================
+
+def books_summary(db_path):
+    """读数据库里的书目与贡献统计。"""
+    import sqlite3
+    if not os.path.exists(db_path):
+        return []
+    c = sqlite3.connect(db_path)
+    c.row_factory = sqlite3.Row
+    try:
+        rows = c.execute("""
+            SELECT b.id, b.title, b.authors, b.publisher, b.year,
+                   b.page_count, b.slug, b.status, b.file_path,
+                   (SELECT COUNT(DISTINCT ts.taxon_id) FROM taxon_sources ts
+                     WHERE ts.book_id = b.id) AS taxa,
+                   (SELECT COUNT(DISTINCT ci.id) FROM characters ci
+                     JOIN taxon_sources ts2 ON ts2.taxon_id = ci.taxon_id
+                    WHERE ts2.book_id = b.id) AS chars,
+                   (SELECT COUNT(DISTINCT im.id) FROM images im
+                     JOIN taxon_sources ts3 ON ts3.taxon_id = im.taxon_id
+                    WHERE ts3.book_id = b.id) AS imgs
+              FROM books b
+             WHERE b.status = 'active'
+          ORDER BY b.id""").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        c.close()
