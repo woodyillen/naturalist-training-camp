@@ -374,12 +374,16 @@ class _PagePrefetch:
             if not os.path.exists(page_path):
                 try:
                     img.convert("RGB").save(page_path, quality=90)
-                except OSError:
-                    pass
+                except (OSError, PermissionError):
+                    page_path = None  # 缓存被占用：改提交内存图 OCR
             self.page_paths[pno] = page_path
             self.images[pno] = img
-            self.futures[pno] = self.exe.submit(
-                ocr_engine.ocr_page, page_path, 0.55)
+            if page_path and os.path.exists(page_path):
+                self.futures[pno] = self.exe.submit(
+                    ocr_engine.ocr_page, page_path, 0.55)
+            else:
+                self.futures[pno] = self.exe.submit(
+                    ocr_engine.ocr_page_from_image, img, 0.55)
             self.pos += 1
 
     def get(self, pno):
@@ -395,7 +399,7 @@ class _PagePrefetch:
         page_path = self.page_paths.pop(pno, None)
         img = self.images.pop(pno, None)
         self._fill()
-        if items is None or page_path is None:
+        if items is None or img is None:
             return None
         return {"page_path": page_path, "img": img, "items": items}
 
@@ -945,8 +949,9 @@ class IngestEngine:
                 try:
                     img.convert("RGB").save(page_path, quality=90)
                     items = ocr_engine.ocr_page(page_path, min_conf=0.5)
-                except Exception:
-                    items = []
+                except (OSError, PermissionError):
+                    # 缓存文件被占用：直接用内存图 OCR，样本依然有效
+                    items = ocr_engine.ocr_page_from_image(img, min_conf=0.5)
             sample.append((img, items))
             if len(sample) >= sample_n:
                 break
@@ -981,9 +986,17 @@ class IngestEngine:
         else:
             img = self._render(doc, pno, dpi)
             # 按书隔离后可安全复用同书缓存；不存在时写入本次渲染图
+            # 注意：同步盘/杀毒软件可能短暂占用缓存文件导致 PermissionError，
+            # 此时跳过落盘直接用内存图 OCR，绝不能让整本书入库失败。
             if not os.path.exists(page_path):
-                img.convert("RGB").save(page_path, quality=90)
-            items = ocr_engine.ocr_page(page_path, min_conf=0.55)
+                try:
+                    img.convert("RGB").save(page_path, quality=90)
+                except (OSError, PermissionError):
+                    page_path = None
+            if page_path and os.path.exists(page_path):
+                items = ocr_engine.ocr_page(page_path, min_conf=0.55)
+            else:
+                items = ocr_engine.ocr_page_from_image(img, min_conf=0.55)
         lines = ocr_engine.cluster_lines(items)
         region = self._classify_region(items, lines, img)
 
@@ -1233,7 +1246,11 @@ class IngestEngine:
         plate_file = os.path.join(ASSETS, "plates", "%s_p%04d.jpg" % (slug, pno))
         os.makedirs(os.path.dirname(plate_file), exist_ok=True)
         if not os.path.exists(plate_file):
-            img.convert("RGB").save(plate_file, quality=88)
+            try:
+                img.convert("RGB").save(plate_file, quality=88)
+            except (OSError, PermissionError) as ex:
+                self.add_issue(c, job_id, book_id, pno, "warn", "plate_save_fail",
+                               "整版图保存失败（文件被占用），已跳过: %s" % ex)
         rel = os.path.relpath(plate_file, LIBRARY_ROOT).replace("\\", "/")
 
         cells = []

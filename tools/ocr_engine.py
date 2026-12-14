@@ -164,6 +164,32 @@ def ocr_page(path, min_conf=0.6, use_cache=True):
     return items
 
 
+def ocr_page_from_image(img, min_conf=0.6):
+    """直接从内存图片做 OCR（页面缓存写盘失败时的降级路径）。
+
+    img 为 RGB PIL 图像；返回格式与 ocr_page 一致（但不做磁盘缓存）。
+    """
+    ocr = get_ocr()
+    arr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    result, _ = ocr(arr)
+    items = []
+    if result:
+        for box, txt, conf in result:
+            if conf < min_conf:
+                continue
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            items.append({
+                "text": txt.strip(), "conf": float(conf), "box": box,
+                "x0": min(xs), "x1": max(xs),
+                "y0": min(ys), "y1": max(ys),
+                "cy": (min(ys) + max(ys)) / 2.0,
+                "h": max(ys) - min(ys),
+            })
+    items.sort(key=lambda d: (d["cy"], d["x0"]))
+    return items
+
+
 def cluster_lines(items, tol_ratio=0.6):
     """
     把文本框按竖直位置聚类成"行"。
