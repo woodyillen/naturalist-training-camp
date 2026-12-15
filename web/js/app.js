@@ -1720,6 +1720,11 @@ function init() {
   loadTaxa();
   loadUser();
   loadTrainFilters();
+  // 显示程序版本（来自后端 /api/version，与本地 exe 版本一致）
+  api('/api/version').then(v => {
+    const el = $('#appVersion');
+    if (el) el.textContent = 'v' + v.version;
+  }).catch(() => {});
 }
 
 async function loadTrainFilters() {

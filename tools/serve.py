@@ -339,6 +339,12 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         p = u.path
 
+        if p == "/api/version":
+            import version as VER
+            return self._send_json({"version": VER.VERSION,
+                                    "name": VER.APP_NAME,
+                                    "note": VER.RELEASE_NOTE})
+
         if p == "/api/stats":
             conn = dao.connect()
             return self._send_json(dao.get_stats(conn))

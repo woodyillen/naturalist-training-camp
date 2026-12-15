@@ -24,7 +24,10 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "打包")
-NAME = "博物学家训练营"
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import version as VER
+NAME = VER.APP_NAME
+EXE_NAME = f"{NAME}_v{VER.VERSION}"   # 带版本号的文件名
 
 
 def main():
@@ -49,13 +52,14 @@ def main():
         (os.path.join(ROOT, "tools", "split_latin.py"), "tools"),
         (os.path.join(ROOT, "tools", "plate_split.py"), "tools"),
         (os.path.join(ROOT, "tools", "process_book.py"), "tools"),
+        (os.path.join(ROOT, "tools", "version.py"), "tools"),
     ]
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
         "--onefile", "--windowed",
-        "--name", NAME,
+        "--name", EXE_NAME,
         "--distpath", OUT,
         "--workpath", os.path.join(ROOT, "work", "pyi_build"),
         "--specpath", os.path.join(ROOT, "work", "pyi_build"),
@@ -68,6 +72,7 @@ def main():
         "--hidden-import", "ingest_engine",
         "--hidden-import", "process_book",
         "--hidden-import", "ingest_tasks",
+        "--hidden-import", "version",
         "--hidden-import", "webview",
         "--hidden-import", "webview.platforms.winforms",
         "--collect-data", "webview",
@@ -99,17 +104,18 @@ def main():
     guide = os.path.join(OUT, "README-运行说明.txt")
     with open(guide, "w", encoding="utf-8") as f:
         f.write(
-            f"博物学家训练营 · 昆虫识别训练系统\n"
+            f"博物学家训练营 · 专业图鉴识别训练系统\n"
+            f"版本：v{VER.VERSION}（{VER.RELEASE_NOTE}）\n"
             f"{'=' * 32}\n\n"
-            f"1. 双击「{NAME}.exe」启动，直接弹出软件窗口。\n"
+            f"1. 双击「{EXE_NAME}.exe」启动，直接弹出软件窗口。\n"
             f"2. 同级的「图鉴库」文件夹存放题库与标本图片，请勿移动或删除；\n"
             f"   更新图鉴时只需替换其中的 db/naturalist.db 与 assets/。\n"
             f"3. 首次运行会在 exe 旁生成 data/ 目录（训练进度、上传文件）。\n"
             f"4. 关闭：直接关闭窗口即可。\n"
-            f"5. 换端口：{NAME}.exe --port 9000\n"
-            f"6. 用浏览器打开：{NAME}.exe --browser\n"
-            f"7. 自定义图鉴库位置：{NAME}.exe --library D:\\我的图鉴库\n")
-    print("打包完成:", os.path.join(OUT, NAME + ".exe"))
+            f"5. 换端口：{EXE_NAME}.exe --port 9000\n"
+            f"6. 用浏览器打开：{EXE_NAME}.exe --browser\n"
+            f"7. 自定义图鉴库位置：{EXE_NAME}.exe --library D:\\我的图鉴库\n")
+    print("打包完成:", os.path.join(OUT, EXE_NAME + ".exe"))
 
 
 if __name__ == "__main__":

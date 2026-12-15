@@ -89,6 +89,12 @@ main { position: relative; z-index: 1; }
   margin: 0; font-family: var(--serif);
   font-size: 19px; font-weight: 700; letter-spacing: .12em;
 }
+.ver-badge {
+  display: inline-block; margin-left: 6px; padding: 1px 6px;
+  font-family: system-ui, sans-serif; font-size: 10px; font-weight: 600;
+  letter-spacing: 0; color: #3a7d5d; background: #e7f4ec;
+  border: 1px solid #b9dcc8; border-radius: 8px; vertical-align: 2px;
+}
 
 .tagline { margin: 0; font-size: 11px; color: var(--ink-3); letter-spacing: .06em; }
 
