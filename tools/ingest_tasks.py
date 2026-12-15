@@ -82,11 +82,35 @@ class TaskStore:
             self.tasks = {}
 
     def _save(self):
+        # 状态文件位于百度同步盘目录，os.replace 偶尔会撞上同步盘/杀毒
+        # 短暂锁定（PermissionError 13），历史上这会让**已经成功完成**的
+        # 入库任务被误标为 failed。这里做多次退避重试，绝不因写状态失败
+        # 而打断入库主流程。
         os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
         tmp = STATE_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.tasks, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, STATE_PATH)
+        blob = json.dumps(self.tasks, ensure_ascii=False, indent=2)
+        last = None
+        for i in range(8):
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(blob)
+                os.replace(tmp, STATE_PATH)
+                return True
+            except (OSError, PermissionError) as ex:
+                last = ex
+                time.sleep(0.15 * (i + 1))
+        # Sync folder may hold the file for a while: keep the in-memory state
+        # (so progress still works) and log once; final save on task finish.
+        try:
+            print("任务状态暂存失败（同步盘占用），稍后重试:", last)
+        except Exception:
+            pass
+        return False
+
+    def flush(self):
+        """强制写盘（任务结束等关键节点）。"""
+        with self.lock:
+            return self._save()
 
     def create(self, pdf_path, title=None, authors=None, year=None,
                publisher=None, pages=None, engine="ingest"):
@@ -152,20 +176,40 @@ TASKS = TaskStore()
 _PAGE_RE = re.compile(r"p(\d+)/(\d+)")
 
 
+_LAST_PROGRESS_SAVE = [0.0]   # [monotonic] 上次进度落盘时间
+
+
 def _log_buffer(tid, line):
-    """把子进程输出转成任务进度，并解析页码给前端进度条。"""
+    """把子进程输出转成任务进度，并解析页码给前端进度条。
+
+    注意：ingest_tasks.json 位于百度同步盘目录，每行输出都写盘会
+    频繁撞上文件占用（PermissionError 13），历史上导致已完成的入库
+    任务被误标为 failed。这里改为节流写盘：仅当页码推进或距上次
+    落盘超过 3 秒时才写，进度本身仍逐行更新在内存里。
+    """
     line = line.rstrip()
     if not line:
         return
-    fields = {"progress": line[-400:]}
-    m = _PAGE_RE.search(line)
-    if m:
-        try:
-            fields["pages_done"] = int(m.group(1))
-            fields["pages_total"] = int(m.group(2))
-        except ValueError:
-            pass
-    TASKS.update(tid, **fields)
+    with TASKS.lock:
+        t = TASKS.tasks.get(tid)
+        if not t:
+            return
+        t["progress"] = line[-400:]
+        changed = False
+        m = _PAGE_RE.search(line)
+        if m:
+            try:
+                done, total = int(m.group(1)), int(m.group(2))
+                if done != t.get("pages_done") or total != t.get("pages_total"):
+                    t["pages_done"] = done
+                    t["pages_total"] = total
+                    changed = True
+            except ValueError:
+                pass
+        now = time.monotonic()
+        if changed or now - _LAST_PROGRESS_SAVE[0] >= 3.0:
+            _LAST_PROGRESS_SAVE[0] = now
+            TASKS._save()   # 已持有 self.lock，直接调用内部保存
 
 
 def _friendly_error(raw, returncode=None):
@@ -294,9 +338,20 @@ def _run_task_locked(tid, task):
         with TASKS.lock:
             TASKS.running[tid] = proc
         out = []
-        for line in proc.stdout:
-            out.append(line)
-            _log_buffer(tid, line)
+        read_error = None
+        try:
+            for line in proc.stdout:
+                out.append(line)
+                try:
+                    _log_buffer(tid, line)
+                except Exception:
+                    # 状态落盘失败（同步盘占用）绝不能中断 stdout 读取，
+                    # 否则已完成的入库任务会被误判为失败。
+                    pass
+        except Exception as ex:
+            # 管道读取异常（编码/同步盘占用等）：仍等待子进程结束，
+            # 以真实退出码判定成败，不把已完成的任务误标为失败。
+            read_error = ex
         proc.wait()
         with TASKS.lock:
             TASKS.running.pop(tid, None)
@@ -322,9 +377,22 @@ def _run_task_locked(tid, task):
                     except Exception:
                         pass
 
+        # 输出末尾的 JSON 统计没有页码，进度会停在最后一个 10 页
+        # 里程碑（如 190/193），成功收尾时把页码补齐，避免前端显示
+        # 「成功却只有 98%」的怪象。
+        final_pages = None
+        if stats and isinstance(stats.get("pages"), int):
+            total = t_total = (TASKS.get(tid) or {}).get("pages_total") or 0
+            if stats["pages"] >= total and total > 0:
+                final_pages = total
         if proc.returncode == 0:
-            TASKS.update(tid, status="done", finished_at=time.time(),
-                         stats=stats or {})
+            fields = {"status": "done", "finished_at": time.time(),
+                      "stats": stats or {}}
+            if final_pages is not None:
+                fields["pages_done"] = final_pages
+            if read_error is not None:
+                fields["note"] = "进度读取中断（不影响入库结果）：%s" % read_error
+            TASKS.update(tid, **fields)
         else:
             err = "\n".join(out[-8:]) if out else ""
             TASKS.update(tid, status="failed", finished_at=time.time(),
