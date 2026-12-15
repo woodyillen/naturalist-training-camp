@@ -656,11 +656,20 @@ class IngestEngine:
         # 4) 中文名精确
         z = normalize_zh(zh)
         if z:
-            row = c.execute(
-                "SELECT id FROM taxa WHERE name_zh=? AND rank=?", (zh, kind)).fetchone()
-            if row:
-                self._register_key(c, row["id"], key, kind)
-                return row["id"], "merged", "zh_exact", 0.9
+            rows = c.execute(
+                "SELECT id, name_zh, name_latin FROM taxa WHERE name_zh=? AND rank=?",
+                (zh, kind)).fetchall()
+            # 同名不同属（跨类群）绝不合并：例如"白桦"植物 vs 昆虫中文别名
+            if len(rows) == 1:
+                row = rows[0]
+                ok = True
+                if latin and " " in latin.strip() and row["name_latin"]:
+                    new_g = split_latin_key(latin)[0]
+                    old_g = split_latin_key(row["name_latin"])[0]
+                    ok = normalize_latin(new_g) == normalize_latin(old_g)
+                if ok:
+                    self._register_key(c, row["id"], key, kind)
+                    return row["id"], "merged", "zh_exact", 0.9
 
         # 5) 中文名包含（短的被长的包含，可能是OCR截断）
         #    铁律：仅凭中文子串绝不能跨类群合并！
@@ -1143,6 +1152,7 @@ class IngestEngine:
                     e["kind"] = PE.detect_rank(e["zh"], e["latin"])
 
         # 合并 / 新建
+        page_taxa = []   # 本页解析出的物种（供"单图兜底"挂图用）
         for e in entries:
             if dry_run:
                 # dry-run 也要报告解析结果 —— 否则调新书时只能看到
@@ -1167,10 +1177,14 @@ class IngestEngine:
             kind = e.get("kind") or "species"
             tid, action, mtype, score = self.resolve_taxon(
                 c, e["latin"], e["zh"], kind, job_id)
+            if tid is not None and kind == "species" and tid not in page_taxa:
+                page_taxa.append(tid)
             if tid is None:
                 tid = self._create_taxon(c, e, book_id, job_id, slug, kind, pno)
                 if tid is None:
                     continue
+                if kind == "species" and tid not in page_taxa:
+                    page_taxa.append(tid)
                 action = "created"
                 self._register_key(c, tid, species_key(e["latin"], e["zh"]), kind)
                 stats["taxa_new"] += 1
@@ -1234,7 +1248,7 @@ class IngestEngine:
         if plate_id:
             self._attach_plate_images(c, book_id, pno, plate_id, cells,
                                       plate_captions.get(pno) or [],
-                                      fig_index, stats)
+                                      fig_index, stats, page_taxa=page_taxa)
 
         c.commit()
 
@@ -1277,7 +1291,7 @@ class IngestEngine:
 
     # 书名页的典型特征：中文名包含"图鉴/图谱/昆虫志/丛书/出版"
     RE_BOOKISH = re.compile(
-        r"(图鉴|图谱|昆虫志|丛书|出版|编著|手册|大全|写真|彩色)")
+        r"(图鉴|图谱|动物志|植物志|真菌志|昆虫志|丛书|出版|编著|手册|大全|写真)")
 
     def _is_genus_only(self, latin):
         """学名是否只有一个词（属名，没有种加词）。"""
@@ -1602,8 +1616,13 @@ class IngestEngine:
         return None
 
     def _attach_plate_images(self, c, book_id, pno, plate_id, cells,
-                             captions, fig_index, stats, only_missing=False):
-        """把图版格子挂到物种上（优先按图注图号，其次按顺序）。"""
+                             captions, fig_index, stats, only_missing=False,
+                             page_taxa=None):
+        """把图版格子挂到物种上（优先按图注图号，其次按顺序）。
+
+        page_taxa: 本页解析出的物种 id 列表。单图页面若图号匹配失败
+        （植物/鸟类图鉴常见），用本页物种兜底，避免有图却挂不上。
+        """
         if not cells:
             return 0
         n = 0
@@ -1617,6 +1636,10 @@ class IngestEngine:
             if ci < len(captions):
                 fig = captions[ci][1]
             tid = self._match_fig(fig, fig_index) if fig else None
+            # 兜底：单图页面 + 图号匹配失败 + 本页恰好解析出一个物种
+            # => 这张照片必然属于该物种（蘑菇/鸟类/植物图鉴常见版式）
+            if tid is None and len(cells) == 1 and page_taxa and len(page_taxa) == 1:
+                tid = page_taxa[0]
             if tid is None:
                 continue
             exists = c.execute("SELECT id, taxon_id FROM images WHERE file_path=?",

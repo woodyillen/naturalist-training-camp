@@ -92,6 +92,39 @@ async function loadTaxa() {
   }
 }
 
+/* ---------- 图鉴库刷新 ----------
+   入库完成后 / 用户手动点击时调用：重新拉取物种、统计、筛选下拉，
+   保证新入库的图鉴立刻可见（后端每请求都实时查库，无需清缓存）。 */
+async function refreshLibrary() {
+  const btn = $('#btnRefreshLib');
+  if (btn) { btn.disabled = true; btn.textContent = '⟳ 刷新中…'; }
+  // 保留用户当前的筛选条件（下拉重建后不会再重置回去）
+  const keep = {
+    q: $('#searchInput') ? $('#searchInput').value : '',
+    rank: $('#rankFilter') ? $('#rankFilter').value : 'species',
+    book: $('#bookFilter') ? $('#bookFilter').value : '',
+  };
+  state.selected = null;
+  const dp = $('#detailPanel');
+  if (dp) {
+    dp.innerHTML = '<div class="empty-state"><div class="empty-icon">📖</div>' +
+      '<p>选择一个物种查看<br>识别特征、图片与相似种</p></div>';
+  }
+  try {
+    await Promise.all([loadTaxa(), loadStats(), loadTrainFilters()]);
+    // 恢复筛选（新下拉选项里若仍有原书则继续按它筛选）
+    if ($('#rankFilter')) $('#rankFilter').value = keep.rank;
+    if ($('#bookFilter') && keep.book &&
+        [...$('#bookFilter').options].some(o => o.value === keep.book)) {
+      $('#bookFilter').value = keep.book;
+    }
+    if ($('#searchInput')) $('#searchInput').value = keep.q;
+    if (keep.q || keep.rank !== 'species' || keep.book) await loadTaxa();
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '⟳ 刷新'; }
+  }
+}
+
 function renderTaxa() {
   const grid = $('#taxonGrid');
   if (!state.taxa.length) {
@@ -874,6 +907,7 @@ function switchView(v) {
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.view === v));
   $$('.view').forEach(s => s.classList.toggle('hidden', s.id !== 'view-' + v));
 
+  if (v === 'home') refreshLibrary();   // 切回图鉴库时同步最新入库结果
   if (v === 'train' && !state.quiz) loadQuiz();
   if (v === 'growth') { loadUser().then(renderCompanion); renderGrowth(); renderExpeditionMap(); loadCollection(); }
   if (v === 'ingest') { loadBooks(); loadLibrary(); loadTasks(); }
@@ -1408,7 +1442,10 @@ async function loadTasks() {
     const busy = j.tasks.some(t => t.status === 'running' || t.status === 'queued');
     clearTimeout(ING.timer);
     if (busy) ING.timer = setTimeout(loadTasks, 3000);
-    else { loadBooks(); loadLibrary(); }
+    else {
+      loadBooks(); loadLibrary();
+      refreshLibrary();   // 入库结束：图鉴库/统计/筛选下拉同步刷新
+    }
   } catch (e) {
     el.innerHTML = `<div class="hint err">读取失败：${esc(e.message)}</div>`;
   }
@@ -1677,6 +1714,7 @@ function init() {
   setupUpload();
   $('#btnScan').onclick = scanFolder;
   $('#scanFolder').onkeydown = e => { if (e.key === 'Enter') scanFolder(); };
+  if ($('#btnRefreshLib')) $('#btnRefreshLib').onclick = refreshLibrary;
 
   loadStats();
   loadTaxa();

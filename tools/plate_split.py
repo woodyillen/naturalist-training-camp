@@ -187,6 +187,75 @@ def trim_white(img, pad=2, thresh=WHITE_THRESH):
 # 主切分
 # ============================================================
 
+def detect_photo_region(img, min_fraction=0.08):
+    """检测页面中大片彩色照片区域（非网格版式用）。
+
+    昆虫图鉴多是整版规则网格；植物/鸟类/蘑菇图鉴常见
+    「上半页文字描述 + 下半页一张彩照」。这种页面 detect_grid
+    探测不到列（返回 cols=0），需要单独把照片区域裁出来。
+
+    返回 (x0, y0, x1, y1) 或 None。
+    """
+    rgb = np.array(img.convert("RGB")).astype(np.int16)
+    if rgb.size == 0:
+        return None
+    chroma = rgb.max(2) - rgb.min(2)   # 彩色度：黑白文字≈0，照片≫0
+    H, W = chroma.shape
+    bs = 32
+    gh, gw = max(1, H // bs), max(1, W // bs)
+    mask = np.zeros((gh, gw), bool)
+    for i in range(gh):
+        for j in range(gw):
+            blk = chroma[i*bs:(i+1)*bs, j*bs:(j+1)*bs]
+            if blk.size and (blk > 30).mean() > 0.25:
+                mask[i, j] = True
+    if mask.mean() < min_fraction:
+        return None
+    row_has = mask.sum(axis=1)
+    rows = np.where(row_has > gw * 0.25)[0]
+    if len(rows) < 5:
+        return None
+    # 取最大的连续彩色行段
+    segs = []
+    s = prev = rows[0]
+    for r in rows[1:]:
+        if r - prev > 3:
+            segs.append((s, prev))
+            s = r
+        prev = r
+    segs.append((s, prev))
+    r0, r1 = max(segs, key=lambda x: x[1] - x[0])
+    if r1 - r0 < 4:
+        return None
+    col_has = mask[r0:r1+1].sum(axis=0)
+    cols = np.where(col_has > (r1 - r0) * 0.25)[0]
+    if len(cols) < 3:
+        return None
+    c0, c1 = cols[0], cols[-1]
+    return (int(max(0, c0*bs - 10)), int(max(0, r0*bs - 10)),
+            int(min(W, (c1+1)*bs + 10)), int(min(H, (r1+1)*bs + 10)))
+
+
+def split_photo_region(img, out_dir, slug, page_no):
+    """把页面中的彩色照片区裁成一个物种图（网格切分失败时的兜底）。"""
+    box = detect_photo_region(img)
+    if not box:
+        return []
+    x0, y0, x1, y1 = box
+    cell = img.crop(box)
+    if cell.width < 100 or cell.height < 100:
+        return []
+    W, H = img.size
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, f"{slug}_p{page_no:04d}_c0.jpg")
+    try:
+        cell.convert("RGB").save(out_path, quality=88)
+    except Exception:
+        return []
+    return [(0, out_path, [round(x0/W, 4), round(y0/H, 4),
+                           round((x1-x0)/W, 4), round((y1-y0)/H, 4)])]
+
+
 def split_plate(img, out_dir, slug, page_no, cols=0, rows=0,
                 min_ink_ratio=0.008):
     """
@@ -207,7 +276,10 @@ def split_plate(img, out_dir, slug, page_no, cols=0, rows=0,
     if not (cols and rows):
         cols, rows = detect_grid(arr)
     if not cols or not rows:
-        return []
+        # 网格探测失败——典型的「上半文字 + 下半单张照片」版式
+        # （植物/鸟类/蘑菇图鉴常见）。改用彩色照片区域检测，
+        # 把整块照片作为一个物种图切出，而不是直接放弃这一页。
+        return split_photo_region(img, out_dir, slug, page_no)
 
     cw = W / cols
     ch = H / rows
